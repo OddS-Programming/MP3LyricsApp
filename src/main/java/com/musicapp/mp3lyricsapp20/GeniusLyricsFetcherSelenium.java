@@ -101,7 +101,7 @@ public class GeniusLyricsFetcherSelenium {
         }
     }
 
-    private String normalizeLyrics(String raw) {
+    static String normalizeLyrics(String raw) {
         if (raw == null) return null;
 
         String t = raw;

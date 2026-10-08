@@ -4,15 +4,22 @@ import javafx.application.Application;
 import javafx.application.Platform;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
+import javafx.collections.transformation.FilteredList;
+import javafx.collections.transformation.SortedList;
 import javafx.geometry.Insets;
+import javafx.geometry.Orientation;
 import javafx.geometry.Pos;
+import javafx.scene.Node;
 import javafx.scene.Scene;
 import javafx.scene.control.*;
-import javafx.scene.control.Separator;
 import javafx.scene.control.cell.PropertyValueFactory;
 import javafx.scene.control.cell.TextFieldTableCell;
-import javafx.scene.layout.HBox;
-import javafx.scene.layout.VBox;
+import javafx.scene.input.Clipboard;
+import javafx.scene.input.ClipboardContent;
+import javafx.scene.input.DragEvent;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.TransferMode;
+import javafx.scene.layout.*;
 import javafx.stage.FileChooser;
 import javafx.stage.Stage;
 import org.jaudiotagger.audio.AudioFile;
@@ -22,231 +29,527 @@ import org.jaudiotagger.tag.Tag;
 
 import java.io.File;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class MP3LyricsGUI extends Application {
 
-    private static final boolean LYRICS_HEADLESS = false; // быстрее true, но может блокировать
-
     private DatabaseManager db;
     private GeniusApiClient geniusApi;
-    private GeniusLyricsFetcherSelenium lyricsFetcher;
+    private LyricsService lyricsService;
+    private Stage stage;
 
+    private final ExecutorService worker = Executors.newFixedThreadPool(3, r -> {
+        Thread t = new Thread(r, "mp3lyrics-worker");
+        t.setDaemon(true);
+        return t;
+    });
+
+    // Library
     private final ObservableList<SongRecord> songs = FXCollections.observableArrayList();
     private TableView<SongRecord> table;
+    private TextField libraryFilter;
+    private Label librarySubtitle;
+    private Label detailTitle;
+    private Label detailSub;
+    private TextArea detailLyrics;
+    private Button findLyricsBtn;
+    private Button saveLyricsBtn;
+    private SongRecord shownSong;
+
+    // Search
+    private TextField searchArtist;
+    private TextField searchTrack;
+    private Button searchBtn;
+    private ProgressBar searchProgress;
+    private Label resultTitle;
+    private TextArea searchResult;
+    private Button copyBtn;
+
+    // History
+    private ListView<DatabaseManager.HistoryRow> historyList;
+    private TextArea historyLyrics;
+    private Label historyTitle;
 
     private Label status;
-    private TextArea lyricsArea;
-    private TextArea historyArea;
-    private ProgressBar progress;
 
     @Override
     public void start(Stage stage) {
+        this.stage = stage;
         db = new DatabaseManager();
         geniusApi = GeniusApiClient.fromEnv();
-        lyricsFetcher = new GeniusLyricsFetcherSelenium(LYRICS_HEADLESS);
+        lyricsService = new LyricsService();
 
-        TabPane tabs = new TabPane();
-        tabs.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
-        tabs.getTabs().addAll(createLibraryTab(), createSearchTab(), createHistoryTab());
+        Node library = createLibraryView();
+        Node search = createSearchView();
+        Node history = createHistoryView();
+        StackPane content = new StackPane(library, search, history);
+        showOnly(content, library);
 
-        stage.setTitle("MP3 Lyrics Manager Pro");
-        stage.setWidth(1100);
-        stage.setHeight(800);
-        stage.setScene(new Scene(tabs));
+        ToggleGroup nav = new ToggleGroup();
+        ToggleButton navLibrary = navButton("♫  Library", nav, () -> showOnly(content, library));
+        ToggleButton navSearch = navButton("⌕  Lyrics search", nav, () -> showOnly(content, search));
+        ToggleButton navHistory = navButton("◷  History", nav, () -> {
+            showOnly(content, history);
+            loadHistory();
+        });
+        navLibrary.setSelected(true);
+
+        Label brand = new Label("Lyrics");
+        brand.getStyleClass().add("brand");
+        Label dot = new Label("●");
+        dot.getStyleClass().add("brand-dot");
+        HBox brandBox = new HBox(8, dot, brand);
+        brandBox.setAlignment(Pos.CENTER_LEFT);
+        brandBox.setPadding(new Insets(4, 8, 18, 8));
+
+        VBox sidebar = new VBox(6, brandBox, navLibrary, navSearch, navHistory);
+        sidebar.getStyleClass().add("sidebar");
+        sidebar.setPadding(new Insets(24, 14, 14, 14));
+        sidebar.setPrefWidth(210);
+        sidebar.setMinWidth(210);
+
+        status = new Label("Ready");
+        status.getStyleClass().add("status-text");
+        HBox statusBar = new HBox(status);
+        statusBar.getStyleClass().add("statusbar");
+
+        BorderPane root = new BorderPane();
+        root.setLeft(sidebar);
+        root.setCenter(content);
+        root.setBottom(statusBar);
+
+        Scene scene = new Scene(root, 1240, 780);
+        scene.getStylesheets().add(getClass().getResource("styles.css").toExternalForm());
+
+        stage.setTitle("MP3 Lyrics Manager");
+        stage.setMinWidth(980);
+        stage.setMinHeight(620);
+        stage.setScene(scene);
         stage.show();
 
         loadSongs();
         loadHistory();
     }
 
-    private Tab createLibraryTab() {
-        VBox root = new VBox(12);
-        root.setPadding(new Insets(20));
+    // ------------------------------------------------------------------ views
 
-        HBox top = new HBox(10);
-        top.setAlignment(Pos.CENTER_LEFT);
+    private Node createLibraryView() {
+        Label title = pageTitle("Library");
+        librarySubtitle = new Label("");
+        librarySubtitle.getStyleClass().add("page-subtitle");
 
-        Label title = new Label("Library");
-        title.setStyle("-fx-font-size: 18; -fx-font-weight: bold;");
+        libraryFilter = new TextField();
+        libraryFilter.setPromptText("Filter by title, artist, album…");
+        libraryFilter.setPrefWidth(300);
 
-        Button add = new Button("Add MP3");
+        Button add = new Button("＋  Add MP3");
+        add.getStyleClass().add("primary");
         add.setOnAction(e -> addMp3());
 
         Button del = new Button("Delete");
+        del.getStyleClass().add("danger");
         del.setOnAction(e -> deleteSelected());
 
         Button refresh = new Button("Refresh");
         refresh.setOnAction(e -> loadSongs());
 
-        top.getChildren().addAll(title, add, del, refresh);
+        Region spacer = new Region();
+        HBox.setHgrow(spacer, Priority.ALWAYS);
+        HBox toolbar = new HBox(10, libraryFilter, spacer, refresh, del, add);
+        toolbar.setAlignment(Pos.CENTER_LEFT);
+
+        FilteredList<SongRecord> filtered = new FilteredList<>(songs, s -> true);
+        libraryFilter.textProperty().addListener((o, a, q) -> {
+            String needle = q == null ? "" : q.trim().toLowerCase();
+            filtered.setPredicate(s -> needle.isEmpty()
+                    || contains(s.getTitle(), needle)
+                    || contains(s.getArtist(), needle)
+                    || contains(s.getAlbum(), needle)
+                    || contains(s.getGenre(), needle));
+            updateLibrarySubtitle(filtered.size());
+        });
 
         table = new TableView<>();
         table.setEditable(true);
-        table.setItems(songs);
-        table.setPrefHeight(450);
+        table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY);
+        SortedList<SongRecord> sorted = new SortedList<>(filtered);
+        sorted.comparatorProperty().bind(table.comparatorProperty());
+        table.setItems(sorted);
+        Label placeholder = new Label("No songs yet\nDrop MP3 files here or press “Add MP3”");
+        placeholder.setStyle("-fx-text-alignment: center;");
+        table.setPlaceholder(placeholder);
 
-        TableColumn<SongRecord, String> cTitle = new TableColumn<>("Title");
-        cTitle.setPrefWidth(220);
-        cTitle.setCellValueFactory(new PropertyValueFactory<>("title"));
-        cTitle.setCellFactory(TextFieldTableCell.forTableColumn());
-        cTitle.setOnEditCommit(e -> { e.getRowValue().setTitle(e.getNewValue()); autoSave(e.getRowValue()); });
+        table.getColumns().add(column("Title", "title", 3.0, (s, v) -> s.setTitle(v)));
+        table.getColumns().add(column("Artist", "artist", 2.4, (s, v) -> s.setArtist(v)));
+        table.getColumns().add(column("Album", "album", 2.4, (s, v) -> s.setAlbum(v)));
+        table.getColumns().add(column("Year", "year", 1.1, (s, v) -> s.setYear(v)));
+        table.getColumns().add(column("Genre", "genre", 1.4, (s, v) -> s.setGenre(v)));
 
-        TableColumn<SongRecord, String> cArtist = new TableColumn<>("Artist");
-        cArtist.setPrefWidth(180);
-        cArtist.setCellValueFactory(new PropertyValueFactory<>("artist"));
-        cArtist.setCellFactory(TextFieldTableCell.forTableColumn());
-        cArtist.setOnEditCommit(e -> { e.getRowValue().setArtist(e.getNewValue()); autoSave(e.getRowValue()); });
+        table.getSelectionModel().selectedItemProperty().addListener((o, a, s) -> showSong(s));
+        table.setOnKeyPressed(e -> {
+            if (e.getCode() == KeyCode.DELETE) deleteSelected();
+        });
 
-        TableColumn<SongRecord, String> cAlbum = new TableColumn<>("Album");
-        cAlbum.setPrefWidth(180);
-        cAlbum.setCellValueFactory(new PropertyValueFactory<>("album"));
-        cAlbum.setCellFactory(TextFieldTableCell.forTableColumn());
-        cAlbum.setOnEditCommit(e -> { e.getRowValue().setAlbum(e.getNewValue()); autoSave(e.getRowValue()); });
+        // Right-hand details panel
+        detailTitle = new Label("Select a song");
+        detailTitle.getStyleClass().add("section-title");
+        detailTitle.setWrapText(true);
+        detailSub = new Label("Pick a track to see and edit its lyrics");
+        detailSub.getStyleClass().add("muted");
+        detailSub.setWrapText(true);
 
-        TableColumn<SongRecord, String> cYear = new TableColumn<>("Year");
-        cYear.setPrefWidth(90);
-        cYear.setCellValueFactory(new PropertyValueFactory<>("year"));
-        cYear.setCellFactory(TextFieldTableCell.forTableColumn());
-        cYear.setOnEditCommit(e -> { e.getRowValue().setYear(e.getNewValue()); autoSave(e.getRowValue()); });
+        detailLyrics = new TextArea();
+        detailLyrics.setWrapText(true);
+        detailLyrics.setPromptText("No lyrics yet");
+        detailLyrics.getStyleClass().add("lyrics-area");
+        detailLyrics.setDisable(true);
+        VBox.setVgrow(detailLyrics, Priority.ALWAYS);
 
-        TableColumn<SongRecord, String> cGenre = new TableColumn<>("Genre");
-        cGenre.setPrefWidth(130);
-        cGenre.setCellValueFactory(new PropertyValueFactory<>("genre"));
-        cGenre.setCellFactory(TextFieldTableCell.forTableColumn());
-        cGenre.setOnEditCommit(e -> { e.getRowValue().setGenre(e.getNewValue()); autoSave(e.getRowValue()); });
+        findLyricsBtn = new Button("Find lyrics");
+        findLyricsBtn.getStyleClass().add("primary");
+        findLyricsBtn.setDisable(true);
+        findLyricsBtn.setOnAction(e -> findLyricsForSelected());
 
-        table.getColumns().addAll(cTitle, cArtist, cAlbum, cYear, cGenre);
+        saveLyricsBtn = new Button("Save");
+        saveLyricsBtn.setDisable(true);
+        saveLyricsBtn.setOnAction(e -> saveLyricsForSelected());
 
-        status = new Label("Ready");
-        root.getChildren().addAll(top, new Separator(), table, status);
+        HBox detailButtons = new HBox(10, findLyricsBtn, saveLyricsBtn);
 
-        return new Tab("Library", root);
+        VBox detail = new VBox(10, detailTitle, detailSub, detailLyrics, detailButtons);
+        detail.getStyleClass().add("card");
+        detail.setMinWidth(300);
+
+        SplitPane split = new SplitPane(table, detail);
+        split.setDividerPositions(0.66);
+        SplitPane.setResizableWithParent(detail, true);
+        VBox.setVgrow(split, Priority.ALWAYS);
+
+        VBox header = new VBox(2, title, librarySubtitle);
+        VBox root = new VBox(16, header, toolbar, split);
+        root.setPadding(new Insets(28, 28, 20, 28));
+
+        // Drag & drop MP3 files straight into the window
+        root.setOnDragOver(e -> {
+            if (hasMp3(e)) {
+                e.acceptTransferModes(TransferMode.COPY);
+                if (!table.getStyleClass().contains("drop-hint")) table.getStyleClass().add("drop-hint");
+            }
+            e.consume();
+        });
+        root.setOnDragExited(e -> table.getStyleClass().remove("drop-hint"));
+        root.setOnDragDropped(e -> {
+            table.getStyleClass().remove("drop-hint");
+            boolean ok = hasMp3(e);
+            if (ok) addFiles(e.getDragboard().getFiles());
+            e.setDropCompleted(ok);
+            e.consume();
+        });
+
+        return root;
     }
 
-    private Tab createSearchTab() {
-        VBox root = new VBox(12);
-        root.setPadding(new Insets(20));
+    private Node createSearchView() {
+        VBox header = new VBox(2, pageTitle("Lyrics search"), subtitle("Find lyrics on Genius by artist and track"));
 
-        Label title = new Label("Lyrics search (Genius)");
-        title.setStyle("-fx-font-size: 18; -fx-font-weight: bold;");
+        searchArtist = new TextField();
+        searchArtist.setPromptText("Artist");
+        searchTrack = new TextField();
+        searchTrack.setPromptText("Track");
+        HBox.setHgrow(searchArtist, Priority.ALWAYS);
+        HBox.setHgrow(searchTrack, Priority.ALWAYS);
 
-        HBox box = new HBox(10);
-        box.setAlignment(Pos.CENTER_LEFT);
+        searchBtn = new Button("Search");
+        searchBtn.getStyleClass().add("primary");
+        searchBtn.setDefaultButton(true);
+        searchBtn.setOnAction(e -> searchLyrics(searchArtist.getText(), searchTrack.getText()));
+        searchArtist.setOnAction(e -> searchTrack.requestFocus());
+        searchTrack.setOnAction(e -> searchBtn.fire());
 
-        TextField artist = new TextField();
-        artist.setPromptText("Artist");
-        artist.setPrefWidth(250);
+        HBox form = new HBox(10, searchArtist, searchTrack, searchBtn);
+        form.setAlignment(Pos.CENTER_LEFT);
 
-        TextField track = new TextField();
-        track.setPromptText("Track");
-        track.setPrefWidth(250);
+        searchProgress = new ProgressBar(0);
+        searchProgress.setMaxWidth(Double.MAX_VALUE);
+        searchProgress.setVisible(false);
+        searchProgress.managedProperty().bind(searchProgress.visibleProperty());
 
-        Button search = new Button("Search");
-        search.setOnAction(e -> searchLyrics(artist.getText(), track.getText()));
+        VBox formCard = new VBox(12, form, searchProgress);
+        formCard.getStyleClass().add("card");
 
-        progress = new ProgressBar(0);
-        progress.setPrefWidth(220);
+        resultTitle = new Label("Result");
+        resultTitle.getStyleClass().add("section-title");
+        copyBtn = new Button("Copy");
+        copyBtn.setDisable(true);
+        copyBtn.setOnAction(e -> {
+            ClipboardContent cc = new ClipboardContent();
+            cc.putString(searchResult.getText());
+            Clipboard.getSystemClipboard().setContent(cc);
+            setStatus("Lyrics copied to clipboard");
+        });
+        Region spacer = new Region();
+        HBox.setHgrow(spacer, Priority.ALWAYS);
+        HBox resultHead = new HBox(10, resultTitle, spacer, copyBtn);
+        resultHead.setAlignment(Pos.CENTER_LEFT);
 
-        box.getChildren().addAll(new Label("Artist:"), artist, new Label("Track:"), track, search, progress);
+        searchResult = new TextArea();
+        searchResult.setEditable(false);
+        searchResult.setWrapText(true);
+        searchResult.setPromptText("Lyrics will appear here");
+        searchResult.getStyleClass().add("lyrics-area");
+        VBox.setVgrow(searchResult, Priority.ALWAYS);
 
-        lyricsArea = new TextArea();
-        lyricsArea.setEditable(false);
-        lyricsArea.setWrapText(true);
-        lyricsArea.setPrefHeight(480);
+        VBox resultCard = new VBox(10, resultHead, searchResult);
+        resultCard.getStyleClass().add("card");
+        VBox.setVgrow(resultCard, Priority.ALWAYS);
 
-        root.getChildren().addAll(title, box, new Separator(), lyricsArea);
-        return new Tab("Search", root);
+        VBox root = new VBox(16, header, formCard, resultCard);
+        root.setPadding(new Insets(28, 28, 20, 28));
+        return root;
     }
 
-    private Tab createHistoryTab() {
-        VBox root = new VBox(12);
-        root.setPadding(new Insets(20));
+    private Node createHistoryView() {
+        VBox header = new VBox(2, pageTitle("History"), subtitle("Your recent searches — cached, so repeats are instant"));
 
-        Label title = new Label("History");
-        title.setStyle("-fx-font-size: 18; -fx-font-weight: bold;");
-
-        historyArea = new TextArea();
-        historyArea.setEditable(false);
-        historyArea.setWrapText(true);
-        historyArea.setPrefHeight(520);
+        historyList = new ListView<>();
+        historyList.setPlaceholder(new Label("No searches yet"));
+        historyList.setCellFactory(lv -> new ListCell<>() {
+            @Override
+            protected void updateItem(DatabaseManager.HistoryRow r, boolean empty) {
+                super.updateItem(r, empty);
+                if (empty || r == null) {
+                    setGraphic(null);
+                    return;
+                }
+                Label t = new Label(r.artist() + " — " + r.track());
+                t.getStyleClass().add("cell-title");
+                Label d = new Label(r.searchDate());
+                d.getStyleClass().add("cell-sub");
+                setGraphic(new VBox(2, t, d));
+            }
+        });
+        historyList.getSelectionModel().selectedItemProperty().addListener((o, a, r) -> {
+            if (r == null) {
+                historyTitle.setText("Select an entry");
+                historyLyrics.clear();
+            } else {
+                historyTitle.setText(r.artist() + " — " + r.track());
+                historyLyrics.setText(r.lyrics() == null ? "" : r.lyrics());
+            }
+        });
 
         Button refresh = new Button("Refresh");
         refresh.setOnAction(e -> loadHistory());
-
-        Button clear = new Button("Clear");
-        clear.setOnAction(e -> {
-            db.clearSearchHistory();
-            loadHistory();
+        Button deleteOne = new Button("Delete entry");
+        deleteOne.setOnAction(e -> {
+            DatabaseManager.HistoryRow r = historyList.getSelectionModel().getSelectedItem();
+            if (r == null) return;
+            worker.submit(() -> {
+                db.deleteHistoryItem(r.id());
+                loadHistory();
+            });
         });
+        Button clear = new Button("Clear all");
+        clear.getStyleClass().add("danger");
+        clear.setOnAction(e -> {
+            if (historyList.getItems().isEmpty()) return;
+            if (!confirm("Clear history?", "All cached lyrics from searches will be removed.")) return;
+            worker.submit(() -> {
+                db.clearSearchHistory();
+                loadHistory();
+            });
+        });
+        HBox buttons = new HBox(10, refresh, deleteOne, clear);
 
-        root.getChildren().addAll(title, historyArea, new HBox(10, refresh, clear));
-        return new Tab("History", root);
+        VBox left = new VBox(12, historyList, buttons);
+        VBox.setVgrow(historyList, Priority.ALWAYS);
+        left.setMinWidth(300);
+
+        historyTitle = new Label("Select an entry");
+        historyTitle.getStyleClass().add("section-title");
+        historyLyrics = new TextArea();
+        historyLyrics.setEditable(false);
+        historyLyrics.setWrapText(true);
+        historyLyrics.getStyleClass().add("lyrics-area");
+        VBox.setVgrow(historyLyrics, Priority.ALWAYS);
+        VBox right = new VBox(10, historyTitle, historyLyrics);
+        right.getStyleClass().add("card");
+
+        SplitPane split = new SplitPane(left, right);
+        split.setOrientation(Orientation.HORIZONTAL);
+        split.setDividerPositions(0.38);
+        VBox.setVgrow(split, Priority.ALWAYS);
+
+        VBox root = new VBox(16, header, split);
+        root.setPadding(new Insets(28, 28, 20, 28));
+        return root;
     }
+
+    // ------------------------------------------------------------- library ops
 
     private void addMp3() {
         FileChooser fc = new FileChooser();
+        fc.setTitle("Add MP3 files");
         fc.getExtensionFilters().add(new FileChooser.ExtensionFilter("MP3 Files", "*.mp3"));
-        File f = fc.showOpenDialog(new Stage());
-        if (f == null) return;
+        List<File> files = fc.showOpenMultipleDialog(stage);
+        if (files != null) addFiles(files);
+    }
 
-        try {
-            AudioFile af = AudioFileIO.read(f);
-            Tag tag = af.getTag();
+    private void addFiles(List<File> files) {
+        List<File> mp3s = files.stream().filter(f -> f.getName().toLowerCase().endsWith(".mp3")).toList();
+        if (mp3s.isEmpty()) return;
+        setStatus("Importing " + mp3s.size() + " file(s)…");
 
-            String title = getTag(tag, FieldKey.TITLE);
-            String artist = getTag(tag, FieldKey.ARTIST);
-            String album = getTag(tag, FieldKey.ALBUM);
-            String year = getTag(tag, FieldKey.YEAR);
-            String genre = getTag(tag, FieldKey.GENRE);
+        worker.submit(() -> {
+            int ok = 0;
+            String lastError = null;
+            for (File f : mp3s) {
+                try {
+                    AudioFile af = AudioFileIO.read(f);
+                    Tag tag = af.getTag();
 
-            db.upsertSong(title, artist, album, year, genre, "", f.getAbsolutePath());
-            loadSongs();
+                    String fallbackTitle = f.getName().replaceFirst("(?i)\\.mp3$", "");
+                    String title = getTag(tag, FieldKey.TITLE, fallbackTitle);
+                    String artist = getTag(tag, FieldKey.ARTIST, "Unknown");
+                    String album = getTag(tag, FieldKey.ALBUM, "Unknown");
+                    String year = getTag(tag, FieldKey.YEAR, "Unknown");
+                    String genre = getTag(tag, FieldKey.GENRE, "Unknown");
+                    String lyrics = getTag(tag, FieldKey.LYRICS, "");
 
-            status.setText("Added: " + f.getName());
-        } catch (Exception e) {
-            status.setText("Add error: " + e.getMessage());
-        }
+                    db.upsertSong(title, artist, album, year, genre, lyrics, f.getAbsolutePath());
+                    ok++;
+                } catch (Exception e) {
+                    lastError = f.getName() + ": " + e.getMessage();
+                }
+            }
+            int added = ok;
+            String err = lastError;
+            Platform.runLater(() -> {
+                loadSongs();
+                setStatus(err == null ? "Added " + added + " file(s)" : "Added " + added + ", error: " + err);
+            });
+        });
     }
 
     private void deleteSelected() {
         SongRecord s = table.getSelectionModel().getSelectedItem();
         if (s == null) {
-            status.setText("Select a song to delete");
+            setStatus("Select a song to delete");
             return;
         }
+        if (!confirm("Remove from library?",
+                s.getArtist() + " — " + s.getTitle() + "\n\nThe MP3 file itself stays on disk.")) return;
 
-        Alert a = new Alert(Alert.AlertType.CONFIRMATION);
-        a.setTitle("Confirm");
-        a.setHeaderText("Delete from library (DB)?");
-        a.setContentText(s.getArtist() + " - " + s.getTitle());
+        worker.submit(() -> {
+            db.deleteSongByFilePath(s.getFilePath());
+            Platform.runLater(this::loadSongs);
+        });
+    }
 
-        if (a.showAndWait().orElse(ButtonType.CANCEL) != ButtonType.OK) return;
+    private void showSong(SongRecord s) {
+        shownSong = s;
+        boolean has = s != null;
+        detailLyrics.setDisable(!has);
+        findLyricsBtn.setDisable(!has);
+        saveLyricsBtn.setDisable(!has);
+        if (!has) {
+            detailTitle.setText("Select a song");
+            detailSub.setText("Pick a track to see and edit its lyrics");
+            detailLyrics.clear();
+            return;
+        }
+        detailTitle.setText(s.getTitle());
+        detailSub.setText(s.getArtist() + (isBlank(s.getAlbum()) || "Unknown".equals(s.getAlbum()) ? "" : "  ·  " + s.getAlbum()));
+        detailLyrics.setText(s.getLyrics() == null ? "" : s.getLyrics());
+    }
 
-        db.deleteSongByFilePath(s.getFilePath());
-        loadSongs();
+    private void findLyricsForSelected() {
+        SongRecord s = shownSong;
+        if (s == null) return;
+        findLyricsBtn.setDisable(true);
+        setStatus("Searching lyrics for “" + s.getTitle() + "”…");
+
+        worker.submit(() -> {
+            String artist = s.getArtist();
+            String track = s.getTitle();
+            String lyrics = db.getCachedLyrics(artist, track);
+            String note = null;
+            if (isBlank(lyrics)) {
+                try {
+                    GeniusApiClient.SearchResult r = geniusApi.searchTopHit(artist, track);
+                    lyrics = r == null ? null : lyricsService.fetch(r.url());
+                    if (r == null) note = "Not found on Genius";
+                    else if (isBlank(lyrics)) note = "Lyrics not found / blocked";
+                } catch (Exception ex) {
+                    note = ex.getMessage();
+                }
+                if (!isBlank(lyrics)) {
+                    db.saveSearchHistory(artist, track, lyrics);
+                    loadHistory();
+                }
+            }
+            String finalLyrics = lyrics;
+            String finalNote = note;
+            Platform.runLater(() -> {
+                findLyricsBtn.setDisable(shownSong == null);
+                if (isBlank(finalLyrics)) {
+                    setStatus(finalNote == null ? "Lyrics not found" : finalNote);
+                    return;
+                }
+                s.setLyrics(finalLyrics);
+                if (shownSong == s) detailLyrics.setText(finalLyrics);
+                persistLyrics(s, "Lyrics found and saved");
+            });
+        });
+    }
+
+    private void saveLyricsForSelected() {
+        SongRecord s = shownSong;
+        if (s == null) return;
+        s.setLyrics(detailLyrics.getText());
+        persistLyrics(s, "Lyrics saved");
+    }
+
+    private void persistLyrics(SongRecord s, String doneMessage) {
+        String lyrics = safe(s.getLyrics());
+        String path = s.getFilePath();
+        worker.submit(() -> {
+            db.updateLyrics(path, lyrics);
+            String error = writeLyricsToFile(path, lyrics);
+            Platform.runLater(() -> setStatus(error == null ? doneMessage : doneMessage + " (file tag: " + error + ")"));
+        });
+    }
+
+    private String writeLyricsToFile(String path, String lyrics) {
+        try {
+            AudioFile af = AudioFileIO.read(new File(path));
+            Tag tag = af.getTagOrCreateAndSetDefault();
+            tag.setField(FieldKey.LYRICS, lyrics);
+            af.commit();
+            return null;
+        } catch (Exception e) {
+            return e.getMessage();
+        }
     }
 
     private void autoSave(SongRecord s) {
-        status.setText("Auto-saving...");
-
-        new Thread(() -> {
+        setStatus("Saving…");
+        worker.submit(() -> {
             db.upsertSong(
-                    safe(s.getTitle()),
-                    safe(s.getArtist()),
-                    safe(s.getAlbum()),
-                    safe(s.getYear()),
-                    safe(s.getGenre()),
-                    safe(s.getLyrics()),
-                    s.getFilePath()
-            );
+                    safe(s.getTitle()), safe(s.getArtist()), safe(s.getAlbum()),
+                    safe(s.getYear()), safe(s.getGenre()), safe(s.getLyrics()),
+                    s.getFilePath());
 
-            writeTagsToFile(s);
-
-            Platform.runLater(() -> status.setText("Auto-saved"));
-        }).start();
+            String error = writeTagsToFile(s);
+            Platform.runLater(() -> {
+                setStatus(error == null ? "Saved" : "Saved to library, tag write error: " + error);
+                if (shownSong == s) showSong(s);
+            });
+        });
     }
 
-    private void writeTagsToFile(SongRecord s) {
+    private String writeTagsToFile(SongRecord s) {
         try {
             AudioFile af = AudioFileIO.read(new File(s.getFilePath()));
             Tag tag = af.getTagOrCreateAndSetDefault();
@@ -258,97 +561,199 @@ public class MP3LyricsGUI extends Application {
             tag.setField(FieldKey.GENRE, safe(s.getGenre()));
 
             af.commit();
+            return null;
         } catch (Exception e) {
-            Platform.runLater(() -> status.setText("Tag write error: " + e.getMessage()));
+            return e.getMessage();
         }
     }
 
+    // ------------------------------------------------------------ search / data
+
     private void searchLyrics(String artist, String track) {
-        if (artist == null || artist.trim().isEmpty() || track == null || track.trim().isEmpty()) {
-            lyricsArea.setText("Enter artist and track.");
+        if (isBlank(artist) || isBlank(track)) {
+            setStatus("Enter both artist and track");
+            return;
+        }
+        String a = artist.trim();
+        String t = track.trim();
+
+        String cached = db.getCachedLyrics(a, t);
+        if (!isBlank(cached)) {
+            showSearchResult(a + " — " + t + "  (from cache)", cached);
             return;
         }
 
-        String cached = db.getCachedLyrics(artist.trim(), track.trim());
-        if (cached != null && !cached.isBlank()) {
-            lyricsArea.setText(cached);
-            return;
-        }
+        searchBtn.setDisable(true);
+        searchProgress.setVisible(true);
+        searchProgress.setProgress(-1);
+        resultTitle.setText("Searching…");
+        searchResult.clear();
+        copyBtn.setDisable(true);
+        setStatus("Searching Genius…");
 
-        lyricsArea.setText("Searching...");
-        progress.setProgress(-1);
-
-        new Thread(() -> {
+        worker.submit(() -> {
             try {
-                GeniusApiClient.SearchResult r = geniusApi.searchTopHit(artist.trim(), track.trim());
-
+                GeniusApiClient.SearchResult r = geniusApi.searchTopHit(a, t);
                 if (r == null) {
-                    Platform.runLater(() -> {
-                        progress.setProgress(0);
-                        lyricsArea.setText("Not found on Genius.");
-                    });
+                    finishSearch("Nothing found", "Not found on Genius.");
                     return;
                 }
 
-                String lyrics = lyricsFetcher.fetchLyrics(r.url());
-                if (lyrics == null || lyrics.isBlank()) {
-                    lyrics = "Lyrics not found / blocked.";
+                Platform.runLater(() -> setStatus("Downloading lyrics…"));
+                String lyrics = lyricsService.fetch(r.url());
+                if (isBlank(lyrics)) {
+                    finishSearch(r.artist() + " — " + r.title(), "Lyrics not found or blocked by the site.\n\n" + r.url());
+                    return;
                 }
 
-                String finalLyrics = lyrics;
-                Platform.runLater(() -> {
-                    progress.setProgress(0);
-                    lyricsArea.setText(finalLyrics);
-                });
-
-                db.saveSearchHistory(artist.trim(), track.trim(), lyrics);
+                // Only real lyrics go to the cache/history, never error messages
+                db.saveSearchHistory(a, t, lyrics);
                 loadHistory();
-
+                finishSearch(r.artist() + " — " + r.title(), lyrics);
             } catch (Exception ex) {
-                Platform.runLater(() -> {
-                    progress.setProgress(0);
-                    lyricsArea.setText("Search error:\n" + ex.getMessage());
-                });
+                finishSearch("Search error", String.valueOf(ex.getMessage()));
             }
-        }).start();
+        });
+    }
+
+    private void finishSearch(String title, String text) {
+        Platform.runLater(() -> {
+            searchBtn.setDisable(false);
+            searchProgress.setProgress(0);
+            searchProgress.setVisible(false);
+            showSearchResult(title, text);
+        });
+    }
+
+    private void showSearchResult(String title, String text) {
+        resultTitle.setText(title);
+        searchResult.setText(text);
+        copyBtn.setDisable(false);
+        setStatus("Done");
     }
 
     private void loadSongs() {
-        new Thread(() -> {
+        worker.submit(() -> {
             List<DatabaseManager.SongRow> rows = db.getAllSongs();
-            ObservableList<SongRecord> fresh = FXCollections.observableArrayList();
-            for (DatabaseManager.SongRow r : rows) {
-                fresh.add(new SongRecord(r.id(), r.title(), r.artist(), r.album(), r.year(), r.genre(), r.lyrics(), r.filePath()));
-            }
+            List<SongRecord> fresh = rows.stream()
+                    .map(r -> new SongRecord(r.id(), r.title(), r.artist(), r.album(), r.year(), r.genre(), r.lyrics(), r.filePath()))
+                    .toList();
             Platform.runLater(() -> {
+                String keep = shownSong == null ? null : shownSong.getFilePath();
                 songs.setAll(fresh);
-                status.setText("Loaded: " + fresh.size());
+                updateLibrarySubtitle(fresh.size());
+                if (keep != null) {
+                    fresh.stream().filter(s -> s.getFilePath().equals(keep)).findFirst()
+                            .ifPresent(s -> table.getSelectionModel().select(s));
+                }
+                setStatus("Library: " + fresh.size() + " song(s)");
             });
-        }).start();
+        });
     }
 
     private void loadHistory() {
-        new Thread(() -> {
+        worker.submit(() -> {
             List<DatabaseManager.HistoryRow> rows = db.getSearchHistory();
-            StringBuilder sb = new StringBuilder();
-            for (DatabaseManager.HistoryRow r : rows) {
-                sb.append(r.artist()).append(" - ").append(r.track())
-                        .append(" @ ").append(r.searchDate()).append("\n")
-                        .append(r.lyrics() == null ? "" : r.lyrics())
-                        .append("\n\n");
-            }
-            String text = sb.length() == 0 ? "Empty." : sb.toString();
-            Platform.runLater(() -> historyArea.setText(text));
-        }).start();
+            Platform.runLater(() -> {
+                DatabaseManager.HistoryRow selected = historyList.getSelectionModel().getSelectedItem();
+                historyList.getItems().setAll(rows);
+                if (selected != null) {
+                    rows.stream().filter(r -> r.id() == selected.id()).findFirst()
+                            .ifPresent(r -> historyList.getSelectionModel().select(r));
+                }
+            });
+        });
     }
 
-    private String getTag(Tag tag, FieldKey key) {
+    // ---------------------------------------------------------------- helpers
+
+    private void updateLibrarySubtitle(int shown) {
+        int total = songs.size();
+        librarySubtitle.setText(total == 0 ? "Your collection is empty"
+                : shown == total ? total + " song" + (total == 1 ? "" : "s")
+                : shown + " of " + total + " songs");
+    }
+
+    private TableColumn<SongRecord, String> column(String name, String property, double weight,
+                                                   java.util.function.BiConsumer<SongRecord, String> setter) {
+        TableColumn<SongRecord, String> c = new TableColumn<>(name);
+        c.setCellValueFactory(new PropertyValueFactory<>(property));
+        c.setCellFactory(TextFieldTableCell.forTableColumn());
+        c.setMinWidth(60);
+        c.setPrefWidth(weight * 100);
+        c.setOnEditCommit(e -> {
+            setter.accept(e.getRowValue(), e.getNewValue());
+            autoSave(e.getRowValue());
+        });
+        return c;
+    }
+
+    private ToggleButton navButton(String text, ToggleGroup group, Runnable onSelect) {
+        ToggleButton b = new ToggleButton(text);
+        b.setToggleGroup(group);
+        b.getStyleClass().add("nav-button");
+        b.setMaxWidth(Double.MAX_VALUE);
+        b.setOnAction(e -> {
+            if (!b.isSelected()) b.setSelected(true); // keep one view always selected
+            onSelect.run();
+        });
+        return b;
+    }
+
+    private void showOnly(StackPane stack, Node visible) {
+        for (Node n : stack.getChildren()) {
+            boolean show = n == visible;
+            n.setVisible(show);
+            n.setManaged(show);
+        }
+    }
+
+    private Label pageTitle(String text) {
+        Label l = new Label(text);
+        l.getStyleClass().add("page-title");
+        return l;
+    }
+
+    private Label subtitle(String text) {
+        Label l = new Label(text);
+        l.getStyleClass().add("page-subtitle");
+        return l;
+    }
+
+    private boolean confirm(String header, String content) {
+        Alert a = new Alert(Alert.AlertType.CONFIRMATION, content, ButtonType.OK, ButtonType.CANCEL);
+        a.initOwner(stage);
+        a.setTitle("Confirm");
+        a.setHeaderText(header);
+        a.getDialogPane().getStylesheets().add(getClass().getResource("styles.css").toExternalForm());
+        return a.showAndWait().orElse(ButtonType.CANCEL) == ButtonType.OK;
+    }
+
+    private boolean hasMp3(DragEvent e) {
+        return e.getDragboard().hasFiles()
+                && e.getDragboard().getFiles().stream().anyMatch(f -> f.getName().toLowerCase().endsWith(".mp3"));
+    }
+
+    private void setStatus(String text) {
+        if (Platform.isFxApplicationThread()) status.setText(text);
+        else Platform.runLater(() -> status.setText(text));
+    }
+
+    private static boolean contains(String value, String needle) {
+        return value != null && value.toLowerCase().contains(needle);
+    }
+
+    private static boolean isBlank(String s) {
+        return s == null || s.isBlank();
+    }
+
+    private String getTag(Tag tag, FieldKey key, String fallback) {
         try {
-            if (tag == null) return "Unknown";
+            if (tag == null) return fallback;
             String v = tag.getFirst(key);
-            return (v == null || v.isBlank()) ? "Unknown" : v;
+            return (v == null || v.isBlank()) ? fallback : v;
         } catch (Exception e) {
-            return "Unknown";
+            return fallback;
         }
     }
 
@@ -358,6 +763,7 @@ public class MP3LyricsGUI extends Application {
 
     @Override
     public void stop() {
+        worker.shutdownNow();
         db.close();
     }
 

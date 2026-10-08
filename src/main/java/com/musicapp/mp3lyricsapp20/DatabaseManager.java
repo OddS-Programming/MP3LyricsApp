@@ -74,7 +74,7 @@ public class DatabaseManager {
         }
     }
 
-    public void upsertSong(String title, String artist, String album, String year,
+    public synchronized void upsertSong(String title, String artist, String album, String year,
                            String genre, String lyrics, String filePath) {
 
         String sql = """
@@ -103,7 +103,26 @@ public class DatabaseManager {
         }
     }
 
-    public boolean deleteSongByFilePath(String filePath) {
+    public synchronized void updateLyrics(String filePath, String lyrics) {
+        try (PreparedStatement ps = connection.prepareStatement("UPDATE songs SET lyrics = ? WHERE file_path = ?")) {
+            ps.setString(1, lyrics);
+            ps.setString(2, filePath);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            System.out.println("DB updateLyrics error: " + e.getMessage());
+        }
+    }
+
+    public synchronized void deleteHistoryItem(int id) {
+        try (PreparedStatement ps = connection.prepareStatement("DELETE FROM search_history WHERE id = ?")) {
+            ps.setInt(1, id);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            System.out.println("DB deleteHistoryItem error: " + e.getMessage());
+        }
+    }
+
+    public synchronized boolean deleteSongByFilePath(String filePath) {
         String sql = "DELETE FROM songs WHERE file_path = ?";
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setString(1, filePath);
@@ -114,7 +133,7 @@ public class DatabaseManager {
         }
     }
 
-    public List<SongRow> getAllSongs() {
+    public synchronized List<SongRow> getAllSongs() {
         String sql = "SELECT * FROM songs ORDER BY created_at DESC";
         List<SongRow> res = new ArrayList<>();
 
@@ -140,7 +159,7 @@ public class DatabaseManager {
         return res;
     }
 
-    public void saveSearchHistory(String artist, String track, String lyrics) {
+    public synchronized void saveSearchHistory(String artist, String track, String lyrics) {
         String sql = "INSERT INTO search_history (artist, track, lyrics) VALUES (?, ?, ?)";
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setString(1, artist);
@@ -151,7 +170,7 @@ public class DatabaseManager {
             System.out.println("DB saveHistory error: " + e.getMessage());
         }
     }
-    public String getCachedLyrics(String artist, String track) {
+    public synchronized String getCachedLyrics(String artist, String track) {
         String sql = """
                 SELECT lyrics
                 FROM search_history
@@ -174,7 +193,7 @@ public class DatabaseManager {
         return null;
     }
 
-    public List<HistoryRow> getSearchHistory() {
+    public synchronized List<HistoryRow> getSearchHistory() {
         String sql = "SELECT id, artist, track, lyrics, search_date FROM search_history ORDER BY search_date DESC LIMIT 50";
         List<HistoryRow> res = new ArrayList<>();
 
@@ -197,7 +216,7 @@ public class DatabaseManager {
         return res;
     }
 
-    public void clearSearchHistory() {
+    public synchronized void clearSearchHistory() {
         try (PreparedStatement ps = connection.prepareStatement("DELETE FROM search_history")) {
             ps.executeUpdate();
         } catch (SQLException e) {
@@ -205,7 +224,7 @@ public class DatabaseManager {
         }
     }
 
-    public void close() {
+    public synchronized void close() {
         try {
             if (connection != null && !connection.isClosed()) connection.close();
         } catch (SQLException e) {
